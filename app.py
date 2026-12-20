@@ -20,7 +20,7 @@ def _secret(name):
     except Exception:
         v = None
     v = v or os.getenv(name)
-    if v and name.endswith("KEY"):
+    if v and "KEY" in name:
         # 清掉 key 裡的全形字元、隱形字元、空白、引號等非 ASCII 可見字元
         v = re.sub(r"[^\x21-\x7e]", "", str(v)).strip("\"'")
     return v
@@ -28,7 +28,7 @@ def _secret(name):
 
 def get_api_key():
     """回傳任一可用的 key；都沒有就是 Demo 模式。"""
-    return _secret("ANTHROPIC_API_KEY") or _secret("GEMINI_API_KEY") or _secret("GOOGLE_API_KEY")
+    return _secret("ANTHROPIC_API_KEY") or _secret("GEMINI_API_KEY") or _secret("GEMINI_API_KEY_2") or _secret("GOOGLE_API_KEY")
 
 
 def _call_anthropic(key, system, user, max_tokens):
@@ -47,28 +47,30 @@ def _call_anthropic(key, system, user, max_tokens):
 GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"]
 
 
-def _call_gemini(key, system, user):
+def _call_gemini(key, system, user, deadline):
     import time
 
     from google import genai
     from google.genai import types
 
-    # 每次呼叫最多等 25 秒，避免畫面一直轉圈
-    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=25000))
-    t0 = time.time()
     errs = []
     models = [m for m in [_secret("GEMINI_MODEL")] + GEMINI_MODELS if m]
     models = list(dict.fromkeys(models))  # 去重、保留順序
     for model in models:
-        if time.time() - t0 > 55:
-            errs.append("總等待時間過長，已停止嘗試")
-            break
-        for attempt in range(2):  # 503/429 這類暫時性錯誤，同一個模型重試一次
+        for think in (True, False):  # 先用低思考等級（快），不支援再退回預設
+            remaining = deadline - time.time()
+            if remaining < 5:
+                errs.append("總等待時間用完，已停止嘗試")
+                raise RuntimeError(" | ".join(errs).replace(key, "***"))
+            client = genai.Client(
+                api_key=key, http_options=types.HttpOptions(timeout=int(min(45, remaining) * 1000))
+            )
+            cfg = dict(system_instruction=system, max_output_tokens=8192)
+            if think:
+                cfg["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
             try:
                 r = client.models.generate_content(
-                    model=model,
-                    contents=user,
-                    config=types.GenerateContentConfig(system_instruction=system, max_output_tokens=8192),
+                    model=model, contents=user, config=types.GenerateContentConfig(**cfg)
                 )
                 if r.text:
                     return r.text
@@ -76,22 +78,25 @@ def _call_gemini(key, system, user):
                 break
             except Exception as e:
                 code = getattr(e, "code", None) or getattr(e, "status_code", None)
-                if code in (429, 500, 503) and attempt == 0 and time.time() - t0 < 40:
-                    time.sleep(2)
-                    continue
-                errs.append(f"{model}: {type(e).__name__} {str(e)[:150]}")
+                if think and code == 400:
+                    continue  # 這個模型不支援 thinking_level，改用預設再試
+                errs.append(f"{model}: {type(e).__name__} {str(e)[:120]}")
                 break
     raise RuntimeError(" | ".join(errs).replace(key, "***"))
 
 
 def llm(system: str, user: str, max_tokens: int = 1500):
     """回傳文字；沒有 key 或呼叫失敗時回傳 None（呼叫端會改用 demo 內容，不讓畫面崩潰）。"""
+    import time
+
+    deadline = time.time() + 90  # 整個 AI 呼叫最多等 90 秒
     providers = []
     if _secret("ANTHROPIC_API_KEY"):
         providers.append(lambda: _call_anthropic(_secret("ANTHROPIC_API_KEY"), system, user, max_tokens))
-    gem = _secret("GEMINI_API_KEY") or _secret("GOOGLE_API_KEY")
-    if gem:
-        providers.append(lambda: _call_gemini(gem, system, user))
+    for kname in ["GEMINI_API_KEY", "GEMINI_API_KEY_2", "GOOGLE_API_KEY"]:
+        gk = _secret(kname)
+        if gk:
+            providers.append(lambda gk=gk: _call_gemini(gk, system, user, deadline))
     if not providers:
         return None
     last = None
