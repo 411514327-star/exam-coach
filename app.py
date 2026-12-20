@@ -14,19 +14,20 @@ st.set_page_config(page_title="考古題教練", page_icon="📚", layout="wide"
 
 
 # ───────────────────────── LLM 呼叫 ─────────────────────────
-def get_api_key():
+def _secret(name):
     try:
-        key = st.secrets.get("ANTHROPIC_API_KEY")
+        v = st.secrets.get(name)
     except Exception:
-        key = None
-    return key or os.getenv("ANTHROPIC_API_KEY")
+        v = None
+    return v or os.getenv(name)
 
 
-def llm(system: str, user: str, max_tokens: int = 1500):
-    """回傳文字；沒有 API key 時回傳 None（由呼叫端切換成 demo 內容）。"""
-    key = get_api_key()
-    if not key:
-        return None
+def get_api_key():
+    """回傳任一可用的 key；都沒有就是 Demo 模式。"""
+    return _secret("ANTHROPIC_API_KEY") or _secret("GEMINI_API_KEY") or _secret("GOOGLE_API_KEY")
+
+
+def _call_anthropic(key, system, user, max_tokens):
     import anthropic
 
     client = anthropic.Anthropic(api_key=key)
@@ -37,6 +38,48 @@ def llm(system: str, user: str, max_tokens: int = 1500):
         messages=[{"role": "user", "content": user}],
     )
     return "".join(b.text for b in resp.content if b.type == "text")
+
+
+def _call_gemini(key, system, user):
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=key)
+    last = None
+    for model in [_secret("GEMINI_MODEL"), "gemini-flash-latest", "gemini-2.5-flash"]:
+        if not model:
+            continue
+        try:
+            r = client.models.generate_content(
+                model=model,
+                contents=user,
+                config=types.GenerateContentConfig(system_instruction=system, max_output_tokens=8192),
+            )
+            if r.text:
+                return r.text
+        except Exception as e:  # 換下一個模型名稱再試
+            last = e
+    raise last or RuntimeError("Gemini 沒有回傳內容")
+
+
+def llm(system: str, user: str, max_tokens: int = 1500):
+    """回傳文字；沒有 key 或呼叫失敗時回傳 None（呼叫端會改用 demo 內容，不讓畫面崩潰）。"""
+    providers = []
+    if _secret("ANTHROPIC_API_KEY"):
+        providers.append(lambda: _call_anthropic(_secret("ANTHROPIC_API_KEY"), system, user, max_tokens))
+    gem = _secret("GEMINI_API_KEY") or _secret("GOOGLE_API_KEY")
+    if gem:
+        providers.append(lambda: _call_gemini(gem, system, user))
+    if not providers:
+        return None
+    last = None
+    for call in providers:
+        try:
+            return call()
+        except Exception as e:
+            last = e
+    st.warning(f"AI 呼叫失敗（{type(last).__name__}），已改用預設內容。請檢查 API key 與額度。")
+    return None
 
 
 def extract_json(text: str):
@@ -137,7 +180,7 @@ st.caption("選課 → 引導式作答 → 依考古題風格生成新題")
 
 demo_mode = get_api_key() is None
 if demo_mode:
-    st.warning("目前是 Demo 模式（未設定 ANTHROPIC_API_KEY），AI 回覆為預設內容。")
+    st.warning("目前是 Demo 模式（未設定 GEMINI_API_KEY 或 ANTHROPIC_API_KEY），AI 回覆為預設內容。")
 
 lib = load_library()
 
