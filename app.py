@@ -19,7 +19,11 @@ def _secret(name):
         v = st.secrets.get(name)
     except Exception:
         v = None
-    return v or os.getenv(name)
+    v = v or os.getenv(name)
+    if v and name.endswith("KEY"):
+        # 清掉 key 裡的全形字元、隱形字元、空白、引號等非 ASCII 可見字元
+        v = re.sub(r"[^\x21-\x7e]", "", str(v)).strip("\"'")
+    return v
 
 
 def get_api_key():
@@ -45,7 +49,7 @@ def _call_gemini(key, system, user):
     from google.genai import types
 
     client = genai.Client(api_key=key)
-    last = None
+    errs = []
     for model in [_secret("GEMINI_MODEL"), "gemini-flash-latest", "gemini-2.5-flash"]:
         if not model:
             continue
@@ -57,9 +61,10 @@ def _call_gemini(key, system, user):
             )
             if r.text:
                 return r.text
+            errs.append(f"{model}: 沒有回傳文字")
         except Exception as e:  # 換下一個模型名稱再試
-            last = e
-    raise last or RuntimeError("Gemini 沒有回傳內容")
+            errs.append(f"{model}: {type(e).__name__} {e}")
+    raise RuntimeError(" | ".join(errs).replace(key, "***"))
 
 
 def llm(system: str, user: str, max_tokens: int = 1500):
@@ -78,7 +83,7 @@ def llm(system: str, user: str, max_tokens: int = 1500):
             return call()
         except Exception as e:
             last = e
-    st.warning(f"AI 呼叫失敗（{type(last).__name__}），已改用預設內容。請檢查 API key 與額度。")
+    st.warning(f"AI 呼叫失敗，已改用預設內容。原因：{str(last)[:500]}")
     return None
 
 
