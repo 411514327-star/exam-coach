@@ -44,26 +44,43 @@ def _call_anthropic(key, system, user, max_tokens):
     return "".join(b.text for b in resp.content if b.type == "text")
 
 
+GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"]
+
+
 def _call_gemini(key, system, user):
+    import time
+
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=key)
+    # 每次呼叫最多等 25 秒，避免畫面一直轉圈
+    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=25000))
+    t0 = time.time()
     errs = []
-    for model in [_secret("GEMINI_MODEL"), "gemini-flash-latest", "gemini-2.5-flash"]:
-        if not model:
-            continue
-        try:
-            r = client.models.generate_content(
-                model=model,
-                contents=user,
-                config=types.GenerateContentConfig(system_instruction=system, max_output_tokens=8192),
-            )
-            if r.text:
-                return r.text
-            errs.append(f"{model}: 沒有回傳文字")
-        except Exception as e:  # 換下一個模型名稱再試
-            errs.append(f"{model}: {type(e).__name__} {e}")
+    models = [m for m in [_secret("GEMINI_MODEL")] + GEMINI_MODELS if m]
+    models = list(dict.fromkeys(models))  # 去重、保留順序
+    for model in models:
+        if time.time() - t0 > 55:
+            errs.append("總等待時間過長，已停止嘗試")
+            break
+        for attempt in range(2):  # 503/429 這類暫時性錯誤，同一個模型重試一次
+            try:
+                r = client.models.generate_content(
+                    model=model,
+                    contents=user,
+                    config=types.GenerateContentConfig(system_instruction=system, max_output_tokens=8192),
+                )
+                if r.text:
+                    return r.text
+                errs.append(f"{model}: 沒有回傳文字")
+                break
+            except Exception as e:
+                code = getattr(e, "code", None) or getattr(e, "status_code", None)
+                if code in (429, 500, 503) and attempt == 0 and time.time() - t0 < 40:
+                    time.sleep(2)
+                    continue
+                errs.append(f"{model}: {type(e).__name__} {str(e)[:150]}")
+                break
     raise RuntimeError(" | ".join(errs).replace(key, "***"))
 
 
